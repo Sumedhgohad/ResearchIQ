@@ -3,7 +3,7 @@ fastapi==0.115.0
 uvicorn[standard]==0.30.6
 
 # Settings
-pydantic==2.9.2
+pydantic>=2.9.2
 pydantic-settings==2.5.2
 
 # Database
@@ -15,3 +15,14 @@ alembic==1.13.3
 python-jose[cryptography]==3.3.0
 passlib[bcrypt]==1.7.4
 python-multipart==0.0.9
+
+# Google Cloud Storage (used later, for paper PDF uploads)
+google-cloud-storage==2.18.2
+
+# PDF Processing & Vector Database (RAG pipeline)
+pymupdf
+chromadb
+sentence-transformers
+
+# Gemini LLM Integration
+google-genai

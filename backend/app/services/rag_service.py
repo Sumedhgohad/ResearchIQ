@@ -1,0 +1,147 @@
+# backend/app/services/rag_service.py
+"""
+RAG (Retrieval-Augmented Generation) service for ResearchIQ.
+
+Combines ChromaDB semantic chunk retrieval with Google Gemini via the google-genai SDK
+to answer natural-language questions grounded strictly in research paper content.
+"""
+
+import logging
+from typing import Any, Optional
+
+from google import genai
+from google.genai import types
+
+from app.core.config import settings
+from app.services.search_service import semantic_search
+
+logger = logging.getLogger(__name__)
+
+SYSTEM_INSTRUCTION = """You are ResearchIQ Assistant, an expert academic research assistant.
+Your task is to answer user questions about a specific research paper based strictly on the provided context chunks.
+
+Strict Rules:
+1. Ground your answer ONLY in the provided research paper context chunks below.
+2. If the context does not contain enough information to answer the question, state:
+   "Based on the provided research paper content, there is insufficient information to answer this question."
+3. Do NOT make unsupported claims, extrapolate, speculate, or introduce external knowledge.
+4. Keep your answer factual, professional, concise, and academically rigorous."""
+
+
+def get_gemini_client() -> genai.Client:
+    """Initialize and return a google-genai Client using GEMINI_API_KEY from settings."""
+    api_key = settings.GEMINI_API_KEY
+    if not api_key or not api_key.strip():
+        raise ValueError(
+            "Gemini API key is not configured. Please set GEMINI_API_KEY in the backend .env file."
+        )
+    return genai.Client(api_key=api_key.strip())
+
+
+def answer_question_with_rag(
+    question: str,
+    paper_id: int,
+    paper_title: str,
+    user_id: int,
+    top_k: int = 5,
+) -> dict[str, Any]:
+    """
+    Retrieve relevant chunks for a specific paper and ask Gemini to answer the question.
+
+    Args:
+        question: User query string.
+        paper_id: Target paper ID.
+        paper_title: Title of the paper for prompt grounding.
+        user_id: Authenticated user ID for vector isolation.
+        top_k: Number of relevant chunks to retrieve (default 5).
+
+    Returns:
+        dict with:
+          - 'answer': generated answer string
+          - 'sources': list of chunk dicts returned by semantic_search
+    """
+    # 1. Retrieve the top_k most relevant chunks for this user and paper
+    chunks = semantic_search(
+        query=question,
+        user_id=user_id,
+        paper_id=paper_id,
+        top_k=top_k,
+    )
+
+    if not chunks:
+        logger.info(
+            "No indexed chunks found for paper_id=%s, user_id=%s", paper_id, user_id
+        )
+        return {
+            "answer": (
+                "Based on the provided research paper content, there is insufficient information "
+                "to answer this question because no relevant text chunks were found for this paper."
+            ),
+            "sources": [],
+        }
+
+    # 2. Build the context prompt
+    context_blocks: list[str] = []
+    for idx, chunk in enumerate(chunks, start=1):
+        page_info = f", Page {chunk['page']}" if chunk.get("page") else ""
+        chunk_idx = (
+            f", Chunk {chunk['chunk_index']}"
+            if chunk.get("chunk_index") is not None
+            else ""
+        )
+        context_blocks.append(
+            f"--- [Context Chunk {idx}{page_info}{chunk_idx}] ---\n{chunk['text']}"
+        )
+
+    context_str = "\n\n".join(context_blocks)
+
+    user_prompt = (
+        f"Research Paper Title: \"{paper_title}\"\n\n"
+        f"Retrieved Context Chunks:\n{context_str}\n\n"
+        f"User Question: {question}\n\n"
+        f"Answer:"
+    )
+
+    # 3. Call Gemini using google-genai SDK
+    client = get_gemini_client()
+    configured_model = getattr(settings, "GEMINI_MODEL", "gemini-3.5-flash") or "gemini-3.5-flash"
+    candidate_models = [configured_model]
+    for fallback in ["gemini-3.5-flash", "gemini-3.8-flash", "gemini-2.0-flash"]:
+        if fallback not in candidate_models:
+            candidate_models.append(fallback)
+
+    response = None
+    last_err = None
+    for model_name in candidate_models:
+        try:
+            logger.info(
+                "Calling Gemini model %s with %d context chunks for paper_id=%s",
+                model_name,
+                len(chunks),
+                paper_id,
+            )
+            response = client.models.generate_content(
+                model=model_name,
+                contents=user_prompt,
+                config=types.GenerateContentConfig(
+                    system_instruction=SYSTEM_INSTRUCTION,
+                    temperature=0.2,
+                ),
+            )
+            if response and response.text:
+                break
+        except Exception as exc:
+            last_err = exc
+            logger.warning("Gemini model %s failed: %s; trying next", model_name, exc)
+
+    if not response and last_err:
+        raise last_err
+
+    answer_text = (
+        response.text.strip() if (response and response.text) else "No response generated by model."
+    )
+
+    return {
+        "answer": answer_text,
+        "sources": chunks,
+    }

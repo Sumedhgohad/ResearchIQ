@@ -24,17 +24,16 @@ class Settings(BaseSettings):
     ALGORITHM: str = "HS256"
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 60
 
-    # AWS S3 (used later)
-    AWS_ACCESS_KEY_ID: str = ""
-    AWS_SECRET_ACCESS_KEY: str = ""
-    AWS_S3_BUCKET_NAME: str = ""
-    AWS_REGION: str = "ap-south-1"
+    # Google Cloud Storage (used later, for paper PDF uploads)
+    GCS_BUCKET_NAME: str = "researchiq-papers-2026"
+    GOOGLE_APPLICATION_CREDENTIALS: str = "./gcp-service-account.json"
 
     # ChromaDB (used later)
     CHROMA_DB_PATH: str = "./chroma_data"
 
-    # Gemini LLM (used later)
+    # Gemini LLM
     GEMINI_API_KEY: str = ""
+    GEMINI_MODEL: str = "gemini-3.5-flash"
 
     class Config:
         env_file = ".env"

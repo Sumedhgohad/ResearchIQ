@@ -1,14 +1,21 @@
 # backend/app/api/routes/papers.py
 """
-Paper API routes: full CRUD for paper metadata, scoped to the authenticated user.
+Paper API routes: full CRUD for paper metadata, plus GCS-backed PDF upload,
+scoped to the authenticated user.
 
 All operations require a valid JWT (via get_current_user) and enforce
 ownership: a user can only read, update, or delete their own papers.
 owner_id is never trusted from client input — it is always derived from
 current_user.id.
+
+TEMPORARY: upload_paper() currently logs the full GCS exception and
+includes it in the 502 response detail, to diagnose an upload failure.
+Revert both once the root cause is found (see comments below).
 """
 
-from fastapi import APIRouter, Depends, HTTPException, status
+import logging
+
+from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, status
 from sqlalchemy.orm import Session
 
 from app.database.session import get_db
@@ -16,6 +23,10 @@ from app.models.user import User
 from app.models.paper import Paper
 from app.schemas.paper import PaperCreate, PaperResponse
 from app.api.deps import get_current_user
+from app.services.storage_service import upload_pdf_to_gcs
+from app.services.paper_service import process_paper_pdf, delete_paper_chunks
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter()
 
@@ -27,7 +38,7 @@ def create_paper(
     db: Session = Depends(get_db),
 ):
     """
-    Create paper metadata for the authenticated user.
+    Create paper metadata from a client-supplied file_url (existing JSON flow).
 
     Note: PaperCreate includes an owner_id field, but it is intentionally
     ignored here — the owner is always set from the authenticated user's
@@ -46,6 +57,86 @@ def create_paper(
     db.refresh(new_paper)
 
     return new_paper
+
+
+@router.post("/upload", status_code=status.HTTP_201_CREATED)
+async def upload_paper(
+    title: str = Form(...),
+    authors: str | None = Form(None),
+    abstract: str | None = Form(None),
+    publication_year: int | None = Form(None),
+    file: UploadFile = File(...),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """
+    Upload a PDF to Google Cloud Storage and create the corresponding
+    Paper row, scoped to the authenticated user.
+
+    Order of operations matters here: the file is uploaded to GCS BEFORE
+    any database write. If the GCS upload fails, no Paper row is ever
+    created — this avoids invalid/orphaned records pointing at a file
+    that doesn't actually exist in storage.
+
+    The bucket itself is not made public here or anywhere in this flow;
+    file_url stores only the GCS object path, not a public URL.
+    """
+    # Validate the upload is a PDF (check both content-type and extension,
+    # since some clients don't set content-type reliably)
+    is_pdf_content_type = file.content_type == "application/pdf"
+    is_pdf_extension = (file.filename or "").lower().endswith(".pdf")
+
+    if not (is_pdf_content_type or is_pdf_extension):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Only PDF files are accepted",
+        )
+
+    file_bytes = await file.read()
+
+    # file.filename can technically be None (UploadFile types it as str | None),
+    # so fall back to a safe default rather than passing None into the storage service.
+    safe_filename = file.filename or "upload.pdf"
+
+    # Upload to GCS first. On failure, return an error without touching
+    # PostgreSQL at all — no invalid Paper row is created.
+    try:
+        object_path = upload_pdf_to_gcs(file_bytes, safe_filename)
+    except Exception as e:
+        # TEMPORARY diagnostic: logs full traceback to the server console
+        # and includes the exception message in the response, so we can
+        # see exactly what's failing. Revert to a generic detail message
+        # (and drop the {e}) once the cause is fixed.
+        logger.exception("GCS upload failed")
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"Failed to upload file to storage: {e}",
+        )
+
+    new_paper = Paper(
+        title=title,
+        authors=authors,
+        abstract=abstract,
+        publication_year=publication_year,
+        file_url=object_path,
+        owner_id=current_user.id,
+    )
+    db.add(new_paper)
+    db.commit()
+    db.refresh(new_paper)
+
+    # Process PDF for RAG: extract text, chunk, embed, and store in persistent ChromaDB.
+    # Handled gracefully so indexing failures/empty PDFs never break the GCS upload or DB record.
+    indexing_result = process_paper_pdf(
+        file_bytes=file_bytes,
+        paper_id=new_paper.id,
+        user_id=current_user.id,
+    )
+
+    response = PaperResponse.model_validate(new_paper).model_dump()
+    response["status"] = indexing_result.get("status", "indexed")
+    response["chunks_count"] = indexing_result.get("chunks_count", 0)
+    return response
 
 
 @router.get("/", response_model=list[PaperResponse])
@@ -157,5 +248,8 @@ def delete_paper(
 
     db.delete(paper)
     db.commit()
+
+    # Clean up associated vector embeddings from ChromaDB
+    delete_paper_chunks(paper_id)
 
     return {"detail": "Paper deleted successfully"}
